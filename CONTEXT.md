@@ -16,6 +16,8 @@
 | Infra as Code | AWS CDK 2 |
 | Lambda Adapter | @codegenie/serverless-express |
 | Validação | class-validator + class-transformer |
+| Logger | `pino` + `nestjs-pino` (JSON estruturado) |
+| Observabilidade | Grafana Cloud Loki (CloudWatch → Lambda forwarder) |
 | Testes | Jest + ts-jest + supertest |
 | Package manager | Yarn v1 |
 
@@ -38,11 +40,15 @@ src/
 │   ├── dto/create-user.dto.ts
 │   └── entities/user.entity.ts      # UserDto extends BaseDto
 ├── lambdas/                         # Lambdas standalone (sem NestJS)
-│   ├── sqs-consumer.ts              # Consumer SQS (só console.log)
-│   └── sns-consumer.ts              # Consumer SNS (só console.log)
+│   ├── sqs-consumer.ts              # Consumer SQS (pino logger)
+│   ├── sns-consumer.ts              # Consumer SNS (pino logger)
+│   └── loki-log-forwarder.ts        # Forwarder CloudWatch → Grafana Loki
 └── aws/                             # Integrações AWS opt-in
     ├── sqs/sqs.service.ts, module.ts
     └── sns/sns.service.ts, module.ts
+
+grafana-dashboards/
+└── main-dashboard.json              # Dashboard Grafana com métricas do Loki
 
 lib/
 ├── aws/aws.module.ts                # Provider DynamoDBDocument
@@ -63,6 +69,7 @@ Cria uma stack CloudFormation chamada `ServerBoilerplate-stack` com:
 - **Lambda** (`NodejsFunction`) — NestJS via `@codegenie/serverless-express`
 - **API Gateway REST** — proxy `{proxy+}` para Lambda, com API Key + Usage Plan
 - **Tabela DynamoDB** — single-table com PK `partitionKey`, SK `sortKey`
+- **Loki Forwarder** — Lambda standalone + subscription filters (API, SQS consumer, SNS consumer) que enviam logs do CloudWatch para Grafana Cloud Loki
 
 ### Opt-in (comentado)
 - **SQS** — fila + consumer Lambda + env var `SQS_QUEUE_URL`
@@ -196,12 +203,65 @@ yarn test:e2e       # e2e
 | S3 | ~$0.023/GB/mês vazio | Mínimo centavos |
 | EventBridge | $0 (sem regras) | Scheduler custa ~$1/mês por regra |
 
+| Grafana Cloud Loki | $0 (até 50 GB/mês) | 14 dias de retenção no free tier |
+
 Nada de EC2, ECS, RDS — tudo serverless, pay-per-use.
+
+---
+
+## Logging e Observabilidade (Grafana Cloud Loki)
+
+### Pipeline de logs
+
+```
+NestJS (Lambda) → pino → stdout (JSON) → CloudWatch Logs
+                                              ↓
+                                      subscription filter
+                                              ↓
+                                Loki-forwarder Lambda
+                                              ↓
+                         POST /loki/api/v1/push (HTTP Basic Auth)
+                                              ↓
+                                   Grafana Cloud Loki
+                                              ↓
+                                  Dashboards no Grafana
+```
+
+### Labels do Loki
+
+| Label | Valor | Exemplo |
+|---|---|---|
+| `service` | `APP.SERVICE_NAME` | `ServerBoilerplate` |
+| `context` | Nome da classe | `UsersService`, `Lambda` |
+| `level` | Nível do log | `info`, `error`, `warn` |
+| `lambda` | Nome da função Lambda | `ServerBoilerplate-api` |
+
+### Env vars necessárias
+
+| Variável | Descrição |
+|---|---|
+| `GRAFANA_LOKI_URL` | URL base do Loki (`https://<instance>.grafana.net`) |
+| `GRAFANA_INSTANCE_NAME` | Instance ID do Grafana Cloud (user ID) |
+| `GRAFANA_LOKI_WRITE` | Token de escrita (Access Policy) |
+
+### Dashboards
+
+O arquivo `grafana-dashboards/main-dashboard.json` contém um dashboard pré-construído com:
+- Total Requests, Error Rate, Avg Latency (stat)
+- Requests/min por método + URL (timeseries)
+- Erros 4xx/5xx por minuto (timeseries)
+- Latência p50/p95/p99 (timeseries)
+- Status Codes Breakdown (stacked)
+- Top 10 Endpoints (bargauge)
+
+### autoLogging
+
+O `nestjs-pino` usa `pino-http` com `autoLogging: true`, logando automaticamente toda request/response. Em ambiente Lambda, o API Gateway encerra a conexão abruptamente após receber a resposta, fazendo o `pino-http` emitir `"request aborted"` como falso positivo (não afeta o funcionamento, apenas o log).
 
 ---
 
 ## Configuração inicial para novo serviço
 
 1. `src/app.constants.ts` — `SERVICE_NAME`, `STACK_ID_PREFIX`, `ENTITY_PREFIXES`
-2. `.env` — tabela, domínio
+2. `.env` — tabela, domínio, Loki URL/User/Token
 3. `src/global/environment/EnvConfig.ts` — mapeamento de env vars

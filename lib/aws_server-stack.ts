@@ -4,6 +4,8 @@ import { Construct } from "constructs";
 import path from "path";
 import * as apigateway from "aws-cdk-lib/aws-apigateway";
 import * as dynamodb from "aws-cdk-lib/aws-dynamodb";
+import * as lambda from "aws-cdk-lib/aws-lambda";
+import * as logs from "aws-cdk-lib/aws-logs";
 import { LambdaStack } from "./lambda-stack/lambda-stack.base";
 import { DynamoDbStack } from "./dynamo-stack/dynamo-stack.base";
 import { EnvConfig } from "../src/global/environment/EnvConfig";
@@ -15,6 +17,9 @@ export class AwsServerStack extends cdk.Stack {
     const env: Record<string, string | undefined> = {};
     env[EnvConfig.usersTableName] = process.env[EnvConfig.usersTableName];
     env[EnvConfig.apiDomainName] = process.env[EnvConfig.apiDomainName];
+    env[EnvConfig.lokiUrl] = process.env[EnvConfig.lokiUrl];
+    env[EnvConfig.lokiUsername] = process.env[EnvConfig.lokiUsername];
+    env[EnvConfig.lokiToken] = process.env[EnvConfig.lokiToken];
 
     const definedEnvs = [
       env[EnvConfig.usersTableName],
@@ -123,6 +128,51 @@ export class AwsServerStack extends cdk.Stack {
     });
     snsStack.grantPublish(apiLambda.lambda);
     apiLambda.lambda.addEnvironment("SNS_TOPIC_ARN", snsStack.topic.topicArn);
+
+    // ---------- LOKI FORWARDER ----------
+
+    const lokiForwarder = new LambdaStack(this, {
+      id: "LokiForwarder",
+      entry: path.join(
+        __dirname,
+        "..",
+        "dist",
+        "src",
+        "lambdas",
+        "loki-log-forwarder.js",
+      ),
+      functionName: `${APP.SERVICE_NAME}-loki-forwarder`,
+      environment: {
+        [EnvConfig.lokiUrl]: environment[EnvConfig.lokiUrl],
+        [EnvConfig.lokiUsername]: environment[EnvConfig.lokiUsername],
+        [EnvConfig.lokiToken]: environment[EnvConfig.lokiToken],
+      },
+    });
+
+    const lokiSubscriptions = [
+      { id: "ApiLambda", lambda: apiLambda.lambda },
+      { id: "SqsLambda", lambda: sqsConsumer.lambda },
+      { id: "SnsLambda", lambda: snsConsumer.lambda },
+    ];
+
+    for (const { id, lambda: fn } of lokiSubscriptions) {
+      const logGroupName = `/aws/lambda/${fn.functionName}`;
+      const sourceArn = `arn:aws:logs:${this.region}:${this.account}:log-group:${logGroupName}:*`;
+
+      const permission = new lambda.CfnPermission(this, `${id}CwLogsPermission`, {
+        functionName: lokiForwarder.lambda.functionArn,
+        principal: "logs.amazonaws.com",
+        action: "lambda:InvokeFunction",
+        sourceArn,
+      });
+
+      const subscription = new logs.CfnSubscriptionFilter(this, `${id}LogSubscription`, {
+        logGroupName,
+        filterPattern: "",
+        destinationArn: lokiForwarder.lambda.functionArn,
+      });
+      subscription.node.addDependency(permission);
+    }
 
     // ---------- DOMAIN (opcional, descomente se for usar) ----------
     //

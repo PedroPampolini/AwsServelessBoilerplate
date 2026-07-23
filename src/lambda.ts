@@ -3,21 +3,22 @@ import { Handler, Context, Callback } from "aws-lambda";
 import { NestFactory } from "@nestjs/core";
 import { ExpressAdapter } from "@nestjs/platform-express";
 import { ValidationPipe } from "@nestjs/common";
+import { LoggerErrorInterceptor } from "nestjs-pino";
 import { AppModule } from "./app.module";
 import serverlessExpress from "@codegenie/serverless-express";
 import express from "express";
-import { Logger } from "@nestjs/common";
+import pino from "pino";
+
+const logger = pino({ name: "Lambda" });
 
 let cachedServer: Handler;
-
-const logger = new Logger("Lambda");
-logger.log = console.log;
-logger.error = console.error;
 
 async function bootstrap(): Promise<Handler> {
   const expressApp = express();
   const adapter = new ExpressAdapter(expressApp);
-  const app = await NestFactory.create(AppModule, adapter);
+  const app = await NestFactory.create(AppModule, adapter, {
+    bufferLogs: true,
+  });
 
   app.useGlobalPipes(
     new ValidationPipe({
@@ -27,6 +28,8 @@ async function bootstrap(): Promise<Handler> {
       transformOptions: { enableImplicitConversion: true },
     }),
   );
+
+  app.useGlobalInterceptors(new LoggerErrorInterceptor());
 
   await app.init();
 
@@ -44,7 +47,7 @@ export const handler: Handler = async (
     cachedServer = await bootstrap();
   }
 
-  logger.log(`Evento recebido: ${JSON.stringify(event)}`);
+  logger.info({ eventType: event.rawPath ? "http" : "other" }, "Lambda invoked");
 
   return cachedServer(event, context, callback);
 };
